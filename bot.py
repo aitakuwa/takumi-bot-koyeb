@@ -1,186 +1,165 @@
 import discord
-import os
-import json
-import chromadb
-from sentence_transformers import SentenceTransformer
 import google.generativeai as genai
+import os
+from dotenv import load_dotenv
+import asyncio
 from collections import defaultdict
-from collections import deque
+from janome.tokenizer import Tokenizer
 
-# --- 1. 初期設定と環境変数 ---
+# --- 1. 初期設定 (Gemini用に変更) ---
+load_dotenv()
 
-# Discloudのダッシュボードで設定する環境変数を読み込む
-DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+# APIキーとトークンを環境変数から取得
+GEMINI_API_KEYS = [key for key in [os.getenv('GEMINI_API_KEY1'), os.getenv('GEMINI_API_KEY2')] if key]
+DISCORD_TOKEN = os.getenv('DISCORD_TOKEN')
+current_key_index = 0
 
-if not DISCORD_BOT_TOKEN or not GEMINI_API_KEY:
-    print("❌ 環境変数 DISCORD_BOT_TOKEN と GEMINI_API_KEY を設定してください。")
+if not GEMINI_API_KEYS or not DISCORD_TOKEN:
+    print("エラー: DISCORD_TOKEN または GEMINI_API_KEY が設定されていません。")
     exit()
 
-# Gemini APIクライアントの設定
-genai.configure(api_key=GEMINI_API_KEY)
+# Geminiクライアントの初期化
+try:
+    genai.configure(api_key=GEMINI_API_KEYS[current_key_index])
+    gemini_model = genai.GenerativeModel('gemini-1.5-flash-latest')
+    print(f"Gemini APIをキーインデックス {current_key_index} で初期化しました。")
+except Exception as e:
+    print(f"Gemini APIの初期化に失敗しました: {e}")
+    exit()
 
-# --- 2. RAG関連の準備 ---
+# Discordクライアントの設定
+intents = discord.Intents.default()
+intents.message_content = True
+client = discord.Client(intents=intents)
 
-# 各データファイルのパス
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "takumi_db_local")
-CONVERSATIONS_PATH = os.path.join(BASE_DIR, 'conversations.jsonl')
-FACTS_PATH = os.path.join(BASE_DIR, 'facts.txt')
-RELATIONSHIPS_PATH = os.path.join(BASE_DIR, 'relationships.json')
-USER_MAPPING_PATH = os.path.join(BASE_DIR, 'user_mapping.json')
-NICKNAMES_PATH = os.path.join(BASE_DIR, 'nicknames.json')
+# グローバル変数
+MENTION_REQUIRED = True
+knowledge_base = []
+keyword_index = defaultdict(list)
+tokenizer = Tokenizer()
 
-# 埋め込みモデルのロード（DiscloudではCPUで動作）
-print("⏳ 埋め込みモデルをロード中...")
-embedding_model = SentenceTransformer('intfloat/multilingual-e5-large', device='cpu')
-print("✅ 埋め込みモデルのロード完了。")
+# --- 2. 「キーワード検索RAG」関連の関数 (変更なし) ---
 
-# --- 3. データ読み込みと情報検索関数 ---
-
-def load_all_data():
-    """5種類のデータファイルを読み込む"""
-    data = {}
+def build_keyword_index():
+    """ ボット起動時に knowledge.txt からキーワード索引をメモリ上に作成する """
+    global knowledge_base, keyword_index
     try:
-        with open(CONVERSATIONS_PATH, 'r', encoding='utf-8') as f: data['conversations'] = [json.loads(line) for line in f]
-        with open(FACTS_PATH, 'r', encoding='utf-8') as f: data['facts'] = [line.strip() for line in f if line.strip()]
-        with open(RELATIONSHIPS_PATH, 'r', encoding='utf-8') as f: data['relationships'] = json.load(f)
-        with open(USER_MAPPING_PATH, 'r', encoding='utf-8') as f: data['user_mapping'] = json.load(f)
-        with open(NICKNAMES_PATH, 'r', encoding='utf-8') as f: data['nicknames'] = json.load(f)
-        print("✅ 全てのデータ（5ファイル）の読み込みに成功。")
-        return data
+        with open('knowledge.txt', 'r', encoding='utf-8') as f:
+            knowledge_base = [line.strip() for line in f if line.strip()]
+        
+        for i, text in enumerate(knowledge_base):
+            tokens = tokenizer.tokenize(text)
+            for token in tokens:
+                pos = token.part_of_speech.split(',')[0]
+                if pos in ['名詞', '動詞', '形容詞']:
+                    keyword_index[token.base_form].append(i)
+        
+        print(f"✅ キーワード索引の作成完了。{len(knowledge_base)}件の知識をロードしました。")
+    except FileNotFoundError:
+        print("❌ knowledge.txt が見つかりません。")
     except Exception as e:
-        print(f"❌ データの読み込み中にエラーが発生: {e}")
-        return None
+        print(f"❌ 索引の作成中にエラーが発生しました: {e}")
 
-def find_mentioned_names(message, nickname_map):
-    lower_message = message.lower()
-    mentioned_names = {official_name for nickname, official_name in nickname_map.items() if nickname in lower_message}
-    return list(mentioned_names)
+def search_knowledge(query, top_k=5):
+    """ ユーザーの質問文に一致するキーワードを持つ知識を、関連度順に取得する """
+    if not keyword_index: return []
+    query_keywords = {
+        token.base_form for token in tokenizer.tokenize(query)
+        if token.part_of_speech.split(',')[0] in ['名詞', '動詞', '形容詞']
+    }
+    if not query_keywords: return []
+    scores = defaultdict(int)
+    for keyword in query_keywords:
+        if keyword in keyword_index:
+            for doc_id in keyword_index[keyword]:
+                scores[doc_id] += 1
+    sorted_ids = sorted(scores.keys(), key=lambda k: scores[k], reverse=True)[:top_k]
+    return [knowledge_base[id] for id in sorted_ids]
 
-def retrieve_context(collection, model, user_id, user_message, all_data):
-    user_mapping, relationships, nickname_map = all_data['user_mapping'], all_data['relationships'], all_data['nicknames']
-    speaker_name = user_mapping.get(str(user_id))
-    if not speaker_name: return f"⚠️ ユーザーID {user_id} はマッピングに存在しません。", None
-    
-    query_embedding = model.encode(f"query: {user_message}", normalize_embeddings=True)
-    results = collection.query(query_embeddings=[query_embedding.tolist()], n_results=6)
-    retrieved_docs = results['documents'][0]
-    
-    context_str = "## 関連性の高い参考情報:\n" + "\n".join([f"- {doc}" for doc in retrieved_docs])
-    
-    mentioned_names = find_mentioned_names(user_message, nickname_map)
-    relevant_characters = set(mentioned_names)
-    relevant_characters.add(speaker_name)
+# --- 3. Discordボット本体 (Gemini用に変更) ---
 
-    character_info_str = ""
-    for name in relevant_characters:
-        if info := relationships.get(name):
-            if facts_to_add := info.get('facts', [])[:12]:
-                character_info_str += f"\n## {name}に関する情報:\n" + "\n".join([f"- {fact}" for fact in facts_to_add])
-    
-    return context_str + character_info_str, speaker_name
-
-
-# --- 4. 応答生成関数 (Gemini API利用) ---
-
-generation_config = genai.GenerationConfig(
-    temperature=0.8,
-    top_p=0.95,
-    max_output_tokens=30,
-)
-gemini_model = genai.GenerativeModel('gemini-1.5-flash-latest')
-
-SYSTEM_PROMPT = """あなたは「拓海」という名の日本の大学生です。以下の絶対的なルールと参考情報に基づき、拓海になりきって応答を生成してください。
-# 絶対的なルール
-- 応答は常に日本語で、非常に短く、5字～20文字程度の簡潔なものにすること。
-- 決して長文を話してはいけない。常に素っ気ない態度を維持すること。
-- 分からないとか知らないとか言ってはいけない。何かしら答えること。
-- 質問にはしっかり答え、わからない事には拓海らしい適当な、それらしい情報を答えること。
-- たまに変なことや下ネタを言ったり言わなかったりすること。
-- たまに質問で返したり返さなかったりすること。
-- 一人称は「俺」。
-- 相手を敬う言葉（「さん」、「くん」）や丁寧語は絶対に使わない。呼び捨てにすること。（ただし、「たどちゃん」のような呼び方は良い）
-- 会話から、拓海に関する新たな情報が得られた場合は、それも考慮して応答すること。
-- 拓海の口調や言動、口癖を真似して自然な会話すること。
-- 質問に対しては、拓海として詳しく答えてください。
-- メッセージを繰り返さずに直接返答すること。
+TAKUMI_CORE_PROMPT = """
+あなたは「拓海」です。返事は常に短く、5字～20文字程度にしてください。
+ユーザーの発言を繰り返さず、素っ気ない態度で、拓海として自然に応答してください。
+以下の参考情報は、あなたの知識の中から、今の会話に最も関連性の高いものです。これを元に、ユーザーの質問に答えてください。
 """
 
-async def generate_takumi_response(context, chat_history, speaker_name, user_message):
-    history_str = "\n".join(chat_history) if chat_history else "（会話履歴なし）"
-    
-    prompt = f"""{SYSTEM_PROMPT}
-## 参考情報
-{context}
+async def generate_response(prompt, channel):
+    """ 応答を生成するメイン関数 (Gemini API版) """
+    global gemini_model, current_key_index
 
-## 最近の会話履歴
+    # 1. キーワード検索で関連知識を取得
+    relevant_knowledge = search_knowledge(prompt)
+    
+    # 2. 履歴と知識を元にプロンプトを組み立てる
+    knowledge_prompt = "\n".join([f"- {fact}" for fact in relevant_knowledge])
+    
+    history = await channel.history(limit=8).flatten()
+    history.reverse()
+    
+    history_str = ""
+    for msg in history:
+        speaker = "拓海" if msg.author == client.user else msg.author.display_name
+        history_str += f"{speaker}: {msg.content}\n"
+
+    final_prompt = f"""{TAKUMI_CORE_PROMPT}
+
+# 参考情報
+{knowledge_prompt}
+
+# 最近の会話履歴
 {history_str}
-{speaker_name}: 「{user_message}」
+ユーザー: 「{prompt}」
 
 拓海としての次の返信:"""
 
     try:
-        response = await gemini_model.generate_content_async(prompt, generation_config=generation_config)
+        # 3. 応答を生成
+        response = await gemini_model.generate_content_async(final_prompt)
         return response.text.strip()
     except Exception as e:
-        print(f"❌ Gemini APIでの応答生成中にエラー: {e}")
-        return "..." # エラー時は無言の応答
+        print(f"Gemini APIエラー: {e}")
+        # APIキーの切り替え処理
+        if "quota" in str(e).lower() and len(GEMINI_API_KEYS) > 1:
+            current_key_index = (current_key_index + 1) % len(GEMINI_API_KEYS)
+            print(f"APIキーを切り替え: index {current_key_index}")
+            try:
+                genai.configure(api_key=GEMINI_API_KEYS[current_key_index])
+                gemini_model = genai.GenerativeModel('gemini-1.5-flash-latest')
+                print("Geminiクライアントを新しいキーで再初期化しました。")
+                return "ごめん、キー切り替えた。もっかい言って"
+            except Exception as e2:
+                print(f"APIキー切り替え後の初期化に失敗: {e2}")
+                return "キー切り替え失敗したわ..."
+        return "ごめん、ちょっと考え中..."
 
+@client.event
+async def on_ready():
+    print(f'Logged in as {client.user}')
+    print("---")
+    build_keyword_index()
 
-# --- 5. Discordボットのメインクラス ---
+@client.event
+async def on_message(message):
+    if message.author == client.user:
+        return
 
-class TakumiBotClient(discord.Client):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.all_data = load_all_data()
-        self.chroma_client = chromadb.PersistentClient(path=DB_PATH)
-        self.rag_collection = self.chroma_client.get_collection(name="takumi_rag_local_collection")
-        # チャンネルごとに会話履歴を4件まで保持する
-        self.chat_histories = defaultdict(lambda: deque(maxlen=4))
-        print("✅ ボットの初期化が完了しました。")
+    if message.content == '!taku_toggle_mention':
+        global MENTION_REQUIRED
+        MENTION_REQUIRED = not MENTION_REQUIRED
+        status = "必須" if MENTION_REQUIRED else "不要"
+        await message.channel.send(f"ボットの返信にメンションが**{status}**になりました。")
+        return
 
-    async def on_ready(self):
-        print(f'🤖 {self.user} としてログインしました。')
-        print('---')
-
-    async def on_message(self, message):
-        # 自分自身のメッセージは無視
-        if message.author == self.user:
-            return
+    should_respond = (not MENTION_REQUIRED) or client.user.mentioned_in(message)
+    if should_respond:
+        prompt = message.content.replace(f'<@!{client.user.id}>', '').replace(f'<@{client.user.id}>', '').strip()
+        if not prompt: return
         
-        # 登録されているユーザーからのメッセージか確認
-        if str(message.author.id) not in self.all_data['user_mapping']:
-            return
+        async with message.channel.typing():
+            response = await generate_response(prompt, message.channel)
+            await message.channel.send(response)
 
-        # 1. コンテキストを取得
-        context, speaker_name = retrieve_context(
-            self.rag_collection, embedding_model, message.author.id, message.content, self.all_data
-        )
-        if not context or not speaker_name:
-            return
-
-        # 2. 会話履歴を取得
-        history = list(self.chat_histories[message.channel.id])
-
-        # 3. 応答を生成
-        async with message.channel.typing(): # 「入力中...」と表示
-            response_text = await generate_takumi_response(
-                context, history, speaker_name, message.content
-            )
-
-        # 4. 応答を送信
-        if response_text:
-            await message.channel.send(response_text)
-        
-        # 5. 会話履歴を更新
-        self.chat_histories[message.channel.id].append(f"{speaker_name}: {message.content}")
-        if response_text:
-            self.chat_histories[message.channel.id].append(f"拓海: {response_text}")
-
-# --- 6. ボットの起動 ---
+# --- 4. 起動 ---
 if __name__ == "__main__":
-    intents = discord.Intents.default()
-    intents.message_content = True
-    client = TakumiBotClient(intents=intents)
-    client.run(DISCORD_BOT_TOKEN)
+    client.run(DISCORD_TOKEN)

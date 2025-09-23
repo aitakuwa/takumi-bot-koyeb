@@ -4,4 +4,3 @@ chromadb
 sentence-transformers
 torch
 google-generativeai
-collections-extended

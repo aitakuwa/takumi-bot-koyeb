@@ -5,7 +5,7 @@ import chromadb
 from sentence_transformers import SentenceTransformer
 import google.generativeai as genai
 from collections import defaultdict
-from collections_extended import dequedrop
+from collections import deque
 
 # --- 1. 初期設定と環境変数 ---
 
@@ -137,7 +137,7 @@ class TakumiBotClient(discord.Client):
         self.chroma_client = chromadb.PersistentClient(path=DB_PATH)
         self.rag_collection = self.chroma_client.get_collection(name="takumi_rag_local_collection")
         # チャンネルごとに会話履歴を4件まで保持する
-        self.chat_histories = defaultdict(lambda: dequedrop(maxlen=4))
+        self.chat_histories = defaultdict(lambda: deque(maxlen=4))
         print("✅ ボットの初期化が完了しました。")
 
     async def on_ready(self):
